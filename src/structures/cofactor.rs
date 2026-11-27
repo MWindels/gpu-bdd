@@ -1,13 +1,15 @@
 use std::mem::size_of;
 
-use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap};
-use super::expression::MAX_PROP_TREE_SIZE;
+use cuda_device::warp::{redux_sync_and, redux_sync_or};
+
+use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap, BinaryHeap};
+use super::expression::{MAX_PROP_TREE_SIZE, PropositionalTree};
 
 const COFACTOR_NODE_BITS: usize = 2;
 const COFACTOR_ELEMENTS: usize = MAX_PROP_TREE_SIZE.div_ceil(PACKED_ELEMENT_BITS / COFACTOR_NODE_BITS);
 
 type CofactorArray = [PackedElement; COFACTOR_ELEMENTS];
-type Cofactor = PackedBinaryHeap<COFACTOR_ELEMENTS, COFACTOR_NODE_BITS>;
+type CofactorHeap = PackedBinaryHeap<COFACTOR_ELEMENTS, COFACTOR_NODE_BITS>;
 
 /// Generates a `CofactorArray` initialized with a given default value.
 macro_rules! cofactor_array {
@@ -16,27 +18,37 @@ macro_rules! cofactor_array {
     };
 }
 
+/// Computes the result of repeating a `bits`-sized pattern across a packed element.
+const fn repeating_bits(pattern: PackedElement, bits: usize) -> PackedElement {
+    if bits <= PACKED_ELEMENT_BITS {
+        // Note: Could a warning be better here?
+        debug_assert!(PACKED_ELEMENT_BITS % bits == 0, "pattern does not evenly divide the element size");
+
+        let mut element: PackedElement = 0;
+
+        let mut offset = 0;
+        while offset < PACKED_ELEMENT_BITS {
+            element |= pattern << offset;
+            offset += bits;
+        }
+
+        element
+    } else {
+        pattern
+    }
+}
+
 /// Computes the result of repeating a one-byte pattern across a packed element.
 const fn repeating_byte(pattern: u8) -> PackedElement {
-    let mut element: PackedElement = 0;
-
-    let mut byte = 0;
-    while byte < size_of::<PackedElement>() {
-        element = (element << 8) | (pattern as PackedElement);
-        byte += 1;
-    }
-
-    element
+    repeating_bits(pattern as PackedElement, 8)
 }
 
 /// Applies a unary operation to every element in array `a`.
 /// The result overwrites `a`.
-fn array_unary_op(op: impl Fn(PackedElement) -> PackedElement, a: &mut CofactorArray) -> &mut CofactorArray {
+fn array_unary_op(op: impl Fn(PackedElement) -> PackedElement, a: &mut CofactorArray) {
     for i in 0..COFACTOR_ELEMENTS {
         a[i] = op(a[i]);
     }
-
-    a
 }
 
 /// Applies a binary operation to every pair of elements in arrays
@@ -45,6 +57,11 @@ fn array_binary_op(op: impl Fn(PackedElement, PackedElement) -> PackedElement, a
     for i in 0..COFACTOR_ELEMENTS {
         a[i] = op(a[i], b[i]);
     }
+}
+
+/// Negates the elements of `a`.
+fn array_not(a: &mut CofactorArray) {
+    array_unary_op(|a_i| -> PackedElement {!a_i}, a);
 }
 
 /// Writes the elements of `b` into `a`.
@@ -64,6 +81,13 @@ fn array_and_repeating(a: &mut CofactorArray, b: PackedElement) {
     array_unary_op(|a_i| -> PackedElement {a_i & b}, a);
 }
 
+/// Applies in-place bitwise AND to every set of identical-index elements in
+/// `a` and `a` equivalents across different threads in a device warp specified
+/// by `participants`.  The result is returned by overwriting `a`.
+fn array_warp_and(a: &mut CofactorArray, participants: u32) {
+    array_unary_op(|a_i| -> PackedElement {redux_sync_and(participants, a_i)}, a);
+}
+
 /// Applies in-place bitwise OR to every pair of elements in `a`
 /// and `b` and returns the result by overwriting `a`.
 fn array_or(a: &mut CofactorArray, b: &CofactorArray) {
@@ -76,7 +100,13 @@ fn array_or_repeating(a: &mut CofactorArray, b: PackedElement) {
     array_unary_op(|a_i| -> PackedElement {a_i | b}, a);
 }
 
-/*
+/// Applies in-place bitwise OR to every set of identical-index elements in
+/// `a` and `a` equivalents across different threads in a device warp specified
+/// by `participants`.  The result is returned by overwriting `a`.
+fn array_warp_or(a: &mut CofactorArray, participants: u32) {
+    array_unary_op(|a_i| -> PackedElement {redux_sync_or(participants, a_i)}, a);
+}
+
 /// Applies in-place bitwise XOR to every pair of elements in `a`
 /// and `b` and returns the result by overwriting `a`.
 fn array_xor(a: &mut CofactorArray, b: &CofactorArray) {
@@ -88,9 +118,11 @@ fn array_xor(a: &mut CofactorArray, b: &CofactorArray) {
 fn array_xor_repeating(a: &mut CofactorArray, b: PackedElement) {
     array_unary_op(|a_i| -> PackedElement {a_i ^ b}, a);
 }
-*/
 
-/// Returns constants relevant to bit shifting a whole array.
+/// Returns constants relevant to bit shifting a whole array.  These
+/// include (1) the number of elements the shift will remove, (2) the
+/// number of extra bits the shift will remove after shifting the
+/// elements, and (3) the number of elements the shift will retain.
 const fn array_shift_constants(offset: usize) -> (usize, u32, usize) {
     // Note: The unbounded_sh* functions require a u32 rhs.
     let elems_to_shift: usize = offset / PACKED_ELEMENT_BITS;
@@ -147,15 +179,34 @@ fn array_up_shift(a: &mut CofactorArray, offset: usize) {
     }
 }
 
-impl Cofactor {
-    // TODO: prop-tree ascent
-    // TODO: branch ascent
+/// A type which represents a partially-resolved Boolean expression.
+/// Conceptually, this is like a mask on a propositional tree.
+pub struct Cofactor<'p> {
+    prop_tree: &'p PropositionalTree,
+    mask: CofactorHeap,
+}
 
-    /// Computes a mask which covers cofactor nodes which are non-null.
-    pub fn existential_mask(self: &Self) -> CofactorArray {
+impl Cofactor<'_> {
+    const NULL: u8 = 0b00;
+    const UNKNOWN: u8 = 0b01;
+    const FALSE: u8 = 0b10;
+    const TRUE: u8 = 0b11;
+
+    /// Creates a new cofactor of some propositional tree.
+    fn new<'p>(prop_tree: &'p PropositionalTree) -> Cofactor<'p> {
+        Cofactor::<'p> {
+            prop_tree,
+            mask: CofactorHeap::new(),
+        }
+    }
+
+    /// Extracts the high and low bits of each cofactor node.  The
+    /// results are returned in two separate arrays.  The high bits
+    /// are returned shifted down one position for easier comparison.
+    fn high_low_bits(self: &Self) -> (CofactorArray, CofactorArray) {
         // Need two copies of the cofactor heap.
-        let mut high_bits = self.heap.clone();
-        let mut low_bits = self.heap.clone();
+        let mut high_bits = self.mask.array.clone();
+        let mut low_bits = self.mask.array.clone();
 
         // Extract the high bits of each cofactor node.
         array_and_repeating(&mut high_bits, repeating_byte(0xAA));
@@ -163,6 +214,14 @@ impl Cofactor {
 
         // Extract the low bits of each cofactor node.
         array_and_repeating(&mut low_bits, repeating_byte(0x55));
+
+        (high_bits, low_bits)
+    }
+
+    /// Computes a mask which covers cofactor nodes which are non-null.
+    fn existential_mask(self: &Self) -> CofactorArray {
+        // We're going to compare the high and low bits of the cofactor nodes.
+        let (mut high_bits, mut low_bits) = self.high_low_bits();
 
         // Evaluate where either high or low bits are true and make a copy.
         array_or(&mut high_bits, &low_bits);
@@ -176,24 +235,105 @@ impl Cofactor {
         high_bits
     }
 
+    /// Computes a mask which covers cofactor nodes which represent unknown values.
+    fn unknown_mask(self: &Self) -> CofactorArray {
+        // We need to compare the high and low bits of the cofactor nodes.
+        let (mut high_bits, mut low_bits) = self.high_low_bits();
+
+        // Check where the high bits are 0 and the low bits are 1, then duplicate.
+        array_not(&mut high_bits);
+        array_and(&mut high_bits, &low_bits);
+        array_overwrite(&mut low_bits, &high_bits);
+
+        // Shift one copy up and join them.
+        array_up_shift(&mut high_bits, 1);
+        array_or(&mut high_bits, &low_bits);
+
+        // Return the array we wrote the mask to.
+        high_bits
+    }
+
     /// Computes a mask which covers cofactor nodes which represent a literal.
-    pub fn literal_mask(self: &Self) -> CofactorArray {
-        // Need one copy of the cofactor heap and a location for the upcoming high bits.
-        let mut low_bits = self.heap.clone();
+    fn literal_mask(self: &Self) -> CofactorArray {
+        // Need one copy of the cofactor heap and a location for the upcoming low bits.
+        let mut high_bits = self.mask.array.clone();
         let mut copy_bits: CofactorArray = cofactor_array!(0);
 
-        // Extract the low bits of each cofactor node.
-        array_and_repeating(&mut low_bits, repeating_byte(0x55));
+        // Extract the high bits of each cofactor node.
+        array_and_repeating(&mut high_bits, repeating_byte(0xAA));
 
-        // Copy the extracted low bits and move them to the high position.
-        array_overwrite(&mut copy_bits, &low_bits);
-        array_up_shift(&mut copy_bits, 1);
+        // Copy the high bits and move them to the low position.
+        array_overwrite(&mut copy_bits, &high_bits);
+        array_down_shift(&mut copy_bits, 1);
 
-        // Join the original low bits with the up-shifted copy.
-        array_or(&mut low_bits, &copy_bits);
+        // Join the original high bits with the down-shifted copy.
+        array_or(&mut high_bits, &copy_bits);
 
-        // Return low_bits since it was last written to.
-        low_bits
+        // Return high_bits since it was last written to.
+        high_bits
+    }
+
+    /// Composes two cofactors together.  In node-existential terms,
+    /// this is analogous to computing the bitwise AND of two cofactors.
+    /// Literals are preserved according to the composed existential mask.
+    /// Because cofactor simplification proceeds only by Boolean annihilation
+    /// and truth table resolution, these literals will never conflict with
+    /// eachother.  The result is returned by overwriting the `self` cofactor.
+    /// TODO
+    fn compose(self: &Self) -> CofactorArray {
+        let mut literals = self.literal_mask();
+
+        {
+            // Compute the union of all literals resulting from branch simplifications.
+            array_and(&mut literals, &self.mask.array);
+            array_warp_or(&mut literals, 0xFFFFFFFF);
+
+            // Mask out the literals that no longer appear in the composed cofactor.
+            let mut existential = self.existential_mask();
+            array_warp_and(&mut existential, 0xFFFFFFFF);
+            array_and(&mut literals, &existential);
+        }
+
+        let mut unknowns = self.unknown_mask();
+
+        // Compute all the unknown values in the composed cofactor.
+        array_warp_and(&mut unknowns, 0xFFFFFFFF);
+        array_and_repeating(&mut unknowns, repeating_bits(Self::UNKNOWN as PackedElement, 2));
+
+        // Join the two (disjoint) sets of unknown and literal nodes.
+        array_or(&mut unknowns, &literals);
+
+        // Return the array we last wrote to.
+        unknowns
+
+        // TODO: We need to further simplify the composed cofactor by looking for literal siblings!
+    }
+
+    /// Removes all nodes from the sub-tree rooted at `idx`.
+    fn clear_subtree(self: &mut Self, idx: usize) {
+        let mut start_idx = idx;
+        let mut level: u32 = 0;
+
+        while self.mask.clear_range(start_idx, start_idx + (2 as usize).pow(level)) {
+            match self.mask.left(start_idx) {
+                Some(left_idx) => {
+                    start_idx = left_idx;
+                    level += 1;
+                },
+                None => break,
+            }
+        }
+    }
+
+    /// TODO
+    fn resolve(self: &mut Self, idx: usize, resolution: bool) {
+        //
+    }
+
+    /// TODO
+    fn simplify(self: &Self, variable_idx: usize, resolution: bool) {
+        // assign a resolution to the leaf at idx
+        // ascend the tree as far as you can, resolving sub trees as you go
     }
 }
 
@@ -202,7 +342,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_repeating_byte() {
+    fn test_repeating() {
+        assert_eq!(0, repeating_bits(0, 1));
+        assert_eq!(!0, repeating_bits(1, 1));
+        assert_eq!(repeating_bits(0b0011, 4) & repeating_bits(0b1100, 4), 0);
+        assert_eq!(!(repeating_bits(0b0011, 4) | repeating_bits(0b1100, 4)), 0);
+        assert_eq!(repeating_bits(0xF0F0, 16) & repeating_bits(0x0F0F, 16), 0);
+        assert_eq!(repeating_bits(0xF000000F, 32), 0xF000000F);
+
         assert_eq!(0, repeating_byte(0x00));
         assert_eq!(!0, repeating_byte(0xFF));
         assert_eq!(repeating_byte(0x55) & repeating_byte(0xAA), 0);
@@ -230,6 +377,15 @@ mod tests {
 
         array_or_repeating(&mut result, repeating_byte(0x55));
         assert_eq!(result, a, "expected array_or_repeating to produce a");
+
+        array_not(&mut result);
+        assert_eq!(result, b, "expected array_not to produce b");
+
+        array_xor(&mut result, &a);
+        assert_eq!(result, cofactor_array!(!0), "expected array_xor to produce all 1s");
+
+        array_xor_repeating(&mut result, repeating_byte(0xFF));
+        assert_eq!(result, cofactor_array!(0), "expected array_xor_repeating to produce all 0s");
     }
 
     #[test]

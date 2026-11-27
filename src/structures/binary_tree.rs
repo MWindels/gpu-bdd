@@ -91,13 +91,13 @@ pub const PACKED_ELEMENT_BITS: usize = 8 * size_of::<PackedElement>();
 /// `get(...)` and `set(...)` functions.
 #[derive(Copy, Clone, DeviceCopy)]
 pub struct PackedBinaryHeap<const N: usize, const BITS: usize> {
-    pub(super) heap: [PackedElement; N],
+    pub(super) array: [PackedElement; N],
 }
 
 impl<const N: usize, const BITS: usize> BinaryHeap<PackedElement, N> for PackedBinaryHeap<N, BITS> {
     fn new() -> Self {
         Self {
-            heap: [0; N],
+            array: [0; N],
         }
     }
 
@@ -109,7 +109,7 @@ impl<const N: usize, const BITS: usize> BinaryHeap<PackedElement, N> for PackedB
 impl<const N: usize, const BITS: usize> PackedBinaryHeap<N, BITS> {
     const _ASSERT: () = {
         debug_assert!(
-            size_of::<PackedElement>() % BITS == 0,
+            PACKED_ELEMENT_BITS % BITS == 0,
             "the number of bits per node does not evenly divide the size of the heap's unit element"
         );
     };
@@ -119,27 +119,80 @@ impl<const N: usize, const BITS: usize> PackedBinaryHeap<N, BITS> {
         PACKED_ELEMENT_BITS / BITS
     }
 
-    /// Returns a triplet containing (1) the index of the bitfield that contains the value
-    /// at `idx`, (2) the mask to apply to extract the packed value, and (3) the offset to
-    /// use to recover the packed value after masking the bitfield.
-    fn access(self: &Self, idx: usize) -> (usize, PackedElement, usize) {
-        (
-            idx / Self::nodes_per_element(),
-            ((1 as PackedElement) << BITS) - 1,
-            idx % Self::nodes_per_element(),
-        )
+    /// Returns a mask for fitting an arbitrary value into a node.
+    const fn value_mask() -> PackedElement {
+        ((1 as PackedElement) << BITS) - 1
     }
 
-    /// Unpacks the value at `idx` and returns it by value.
+    /// Returns the index of the element containing the node at `idx`.
+    fn element(idx: usize) -> usize {
+        idx / Self::nodes_per_element()
+    }
+
+    /// Returns the index of the first bit (in an element) belonging to the node at `idx`.
+    fn offset(idx: usize) -> usize {
+        (idx % Self::nodes_per_element()) * BITS
+    }
+
+    /// Returns a mask for accessing a node.
+    fn node_mask(idx: usize) -> PackedElement {
+        Self::value_mask() << Self::offset(idx)
+    }
+
+    /// Returns the value of the node at `idx`.
     pub fn get(self: &Self, idx: usize) -> PackedElement {
-        let (packed_idx, mask, offset) = self.access(idx);
-        (self.heap[packed_idx] & (mask << offset)) >> offset
+        (self.array[Self::element(idx)] & Self::node_mask(idx)) >> Self::offset(idx)
     }
 
-    /// Packs and sets the value at `idx` by value.
+    /// Sets the value of the node at `idx`.
     pub fn set(self: &mut Self, idx: usize, value: PackedElement) {
-        let (packed_idx, mask, offset) = self.access(idx);
-        self.heap[packed_idx] = (self.heap[packed_idx] & !(mask << offset)) ^ ((value & mask) << offset);
+        let element = Self::element(idx);
+
+        self.array[element] = (self.array[element] & !Self::node_mask(idx)) ^ ((value & Self::value_mask()) << Self::offset(idx));
+    }
+
+    /// Zeros the bits covered by `mask`.  If the heap was mutated,
+    /// `true` is returned, otherwise `false` is returned.
+    fn clear_bits(self: &mut Self, element_idx: usize, mask: PackedElement) -> bool {
+        if element_idx < Self::cap() {
+            let mutated = (self.array[element_idx] & mask) != 0;
+            self.array[element_idx] &= !mask;
+
+            mutated
+        } else {
+            false
+        }
+    }
+
+    /// Zeros all nodes in the range [`low_idx`, `high_idx`).  If the
+    /// heap was mutated, `true` is returned, otherwise `false` is returned.
+    pub fn clear_range(self: &mut Self, low_idx: usize, mut high_idx: usize) -> bool {
+        high_idx = high_idx.max(Self::cap());
+
+        if low_idx < high_idx {
+            let low_element_idx = Self::element(low_idx);
+            let low_offset = Self::offset(low_idx);
+
+            let high_element_idx = Self::element(high_idx);
+            let high_offset = Self::offset(high_idx);
+
+            let mut mutated = false;
+
+            if low_element_idx < high_element_idx {
+                mutated |= self.clear_bits(low_element_idx, !(((1 as PackedElement) << low_offset) - 1));
+                mutated |= self.clear_bits(high_element_idx, ((1 as PackedElement) << high_offset) - 1);
+
+                for element_idx in (low_element_idx + 1)..high_element_idx {
+                    mutated |= self.clear_bits(element_idx, !0);
+                }
+            } else {
+                mutated |= self.clear_bits(low_element_idx, (((1 as PackedElement) << (high_offset - low_offset)) - 1) << low_offset);
+            }
+
+            mutated
+        } else {
+            false
+        }
     }
 }
 
