@@ -1,9 +1,7 @@
-use std::mem::size_of;
-
 use cuda_device::warp::{redux_sync_and, redux_sync_or};
 
 use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap, BinaryHeap};
-use super::expression::{MAX_PROP_TREE_SIZE, PropositionalTree};
+use super::expression::{Trit, MAX_PROP_TREE_SIZE, PropositionalTree};
 
 const COFACTOR_NODE_BITS: usize = 2;
 const COFACTOR_ELEMENTS: usize = MAX_PROP_TREE_SIZE.div_ceil(PACKED_ELEMENT_BITS / COFACTOR_NODE_BITS);
@@ -187,16 +185,27 @@ pub struct Cofactor<'p> {
 }
 
 impl Cofactor<'_> {
-    const NULL: u8 = 0b00;
-    const UNKNOWN: u8 = 0b01;
-    const FALSE: u8 = 0b10;
-    const TRUE: u8 = 0b11;
+    const NULL: PackedElement = 0b00;
+    const UNKNOWN: PackedElement = 0b01;
+    const FALSE: PackedElement = 0b10;
+    const TRUE: PackedElement = 0b11;
 
     /// Creates a new cofactor of some propositional tree.
-    fn new<'p>(prop_tree: &'p PropositionalTree) -> Cofactor<'p> {
+    pub fn new<'p>(prop_tree: &'p PropositionalTree) -> Cofactor<'p> {
         Cofactor::<'p> {
             prop_tree,
             mask: CofactorHeap::new(),
+        }
+    }
+
+    /// Returns the value of the node at `idx` as a trit.  If the
+    /// node does not exist, None is returned instead.
+    fn value(self: &Self, idx: usize) -> Option<Trit> {
+        match self.mask.get(idx) {
+            Self::UNKNOWN => Some(Trit::Unknown),
+            Self::FALSE => Some(Trit::False),
+            Self::TRUE => Some(Trit::True),
+            _ => None,
         }
     }
 
@@ -298,7 +307,7 @@ impl Cofactor<'_> {
 
         // Compute all the unknown values in the composed cofactor.
         array_warp_and(&mut unknowns, 0xFFFFFFFF);
-        array_and_repeating(&mut unknowns, repeating_bits(Self::UNKNOWN as PackedElement, 2));
+        array_and_repeating(&mut unknowns, repeating_bits(Self::UNKNOWN, 2));
 
         // Join the two (disjoint) sets of unknown and literal nodes.
         array_or(&mut unknowns, &literals);
@@ -325,15 +334,72 @@ impl Cofactor<'_> {
         }
     }
 
-    /// TODO
-    fn resolve(self: &mut Self, idx: usize, resolution: bool) {
-        //
+    /// Attempts to resolve the operator at `idx`.  Returns a Boolean to indicate
+    /// whether or not the operator was resolvable.  This function sets the value
+    /// of the operator if it was found to be resolvable and was previously unknown.
+    /// This function does not clear the sub-trees of resolved nodes.  If the node at
+    /// `idx` is not an operator, this function returns an error.
+    fn resolve(self: &mut Self, idx: usize) -> Result<bool, &'static str> {
+        if let Some(value) = self.value(idx) {
+            match value {
+                Trit::False | Trit::True => {
+                    Ok(true)
+                },
+                Trit::Unknown => {
+                    // Start by checking whether we've actually got an operator.
+                    let operator = self.prop_tree.operator(idx)?;
+
+                    if let Some(left_idx) = self.mask.left(idx)
+                    && let Some(left_value) = self.value(left_idx)
+                    && let Some(right_idx) = self.mask.right(idx)
+                    && let Some(right_value) = self.value(right_idx) {
+                        match operator(left_value, right_value) {
+                            Trit::False => {
+                                self.mask.set(idx, Self::FALSE);
+                                Ok(true)
+                            },
+                            Trit::True => {
+                                self.mask.set(idx, Self::TRUE);
+                                Ok(true)
+                            },
+                            Trit::Unknown => {
+                                Ok(false)
+                            },
+                        }
+                    } else {
+                        Err("operators must have two children")
+                    }
+                },
+            }
+        } else {
+            Err("cannot resolve node which does not exist")
+        }
     }
 
-    /// TODO
-    fn simplify(self: &Self, variable_idx: usize, resolution: bool) {
-        // assign a resolution to the leaf at idx
-        // ascend the tree as far as you can, resolving sub trees as you go
+    /// This function assigns the value of the node at `idx` to `resolution`
+    /// and attempts to resolve its way up the cofactor tree as far as it can.
+    fn simplify(self: &mut Self, mut idx: usize, resolution: bool) {
+        self.mask.set(idx, if resolution {Self::TRUE} else {Self::FALSE});
+
+        while let Some(parent_idx) = self.mask.parent(idx) {
+            match self.resolve(parent_idx) {
+                Ok(resolvable) => {
+                    if !resolvable {
+                        break;
+                    }
+                },
+                Err(message) => {
+                    panic!("{}", message);
+                },
+            }
+
+            idx = parent_idx;
+        }
+
+        let value = self.mask.get(idx);
+
+        self.clear_subtree(idx);
+        self.mask.set(idx, value);
     }
 }
 

@@ -169,14 +169,14 @@ impl<const N: usize, const BITS: usize> PackedBinaryHeap<N, BITS> {
     pub fn clear_range(self: &mut Self, low_idx: usize, mut high_idx: usize) -> bool {
         high_idx = high_idx.max(Self::cap());
 
+        let mut mutated = false;
+
         if low_idx < high_idx {
             let low_element_idx = Self::element(low_idx);
             let low_offset = Self::offset(low_idx);
 
             let high_element_idx = Self::element(high_idx);
             let high_offset = Self::offset(high_idx);
-
-            let mut mutated = false;
 
             if low_element_idx < high_element_idx {
                 mutated |= self.clear_bits(low_element_idx, !(((1 as PackedElement) << low_offset) - 1));
@@ -188,11 +188,9 @@ impl<const N: usize, const BITS: usize> PackedBinaryHeap<N, BITS> {
             } else {
                 mutated |= self.clear_bits(low_element_idx, (((1 as PackedElement) << (high_offset - low_offset)) - 1) << low_offset);
             }
-
-            mutated
-        } else {
-            false
         }
+
+        mutated
     }
 }
 
