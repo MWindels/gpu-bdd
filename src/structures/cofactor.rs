@@ -1,4 +1,4 @@
-use cuda_device::warp::{redux_sync_and, redux_sync_or};
+use cuda_device::warp::{redux_sync_and, redux_sync_or, match_any_sync, ballot_sync};
 
 use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap, BinaryHeap};
 use super::expression::{Trit, MAX_PROP_TREE_SIZE, PropositionalTree};
@@ -81,9 +81,9 @@ fn array_and_repeating(a: &mut CofactorArray, b: PackedElement) {
 
 /// Applies in-place bitwise AND to every set of identical-index elements in
 /// `a` and `a` equivalents across different threads in a device warp specified
-/// by `participants`.  The result is returned by overwriting `a`.
-fn array_warp_and(a: &mut CofactorArray, participants: u32) {
-    array_unary_op(|a_i| -> PackedElement {redux_sync_and(participants, a_i)}, a);
+/// by `thread_mask`.  The result is returned by overwriting `a`.
+fn array_warp_and(a: &mut CofactorArray, thread_mask: u32) {
+    array_unary_op(|a_i| -> PackedElement {redux_sync_and(thread_mask, a_i)}, a);
 }
 
 /// Applies in-place bitwise OR to every pair of elements in `a`
@@ -100,9 +100,9 @@ fn array_or_repeating(a: &mut CofactorArray, b: PackedElement) {
 
 /// Applies in-place bitwise OR to every set of identical-index elements in
 /// `a` and `a` equivalents across different threads in a device warp specified
-/// by `participants`.  The result is returned by overwriting `a`.
-fn array_warp_or(a: &mut CofactorArray, participants: u32) {
-    array_unary_op(|a_i| -> PackedElement {redux_sync_or(participants, a_i)}, a);
+/// by `thread_mask`.  The result is returned by overwriting `a`.
+fn array_warp_or(a: &mut CofactorArray, thread_mask: u32) {
+    array_unary_op(|a_i| -> PackedElement {redux_sync_or(thread_mask, a_i)}, a);
 }
 
 /// Applies in-place bitwise XOR to every pair of elements in `a`
@@ -198,6 +198,13 @@ impl Cofactor<'_> {
         }
     }
 
+    /// Returns a mask which governs participation in cofactor
+    /// operations which take place at the warp level.
+    fn thread_mask(participants: usize) -> u32 {
+        assert!(participants <= 32, "no more than 32 cofactors can participate simultaneously");
+        (((((1u64) << participants) - 1) << 1) + 1) as u32
+    }
+
     /// Returns the value of the node at `idx` as a trit.  If the
     /// node does not exist, None is returned instead.
     fn value(self: &Self, idx: usize) -> Option<Trit> {
@@ -282,48 +289,12 @@ impl Cofactor<'_> {
         high_bits
     }
 
-    /// Composes two cofactors together.  In node-existential terms,
-    /// this is analogous to computing the bitwise AND of two cofactors.
-    /// Literals are preserved according to the composed existential mask.
-    /// Because cofactor simplification proceeds only by Boolean annihilation
-    /// and truth table resolution, these literals will never conflict with
-    /// eachother.  The result is returned by overwriting the `self` cofactor.
-    /// TODO
-    fn compose(self: &Self) -> CofactorArray {
-        let mut literals = self.literal_mask();
-
-        {
-            // Compute the union of all literals resulting from branch simplifications.
-            array_and(&mut literals, &self.mask.array);
-            array_warp_or(&mut literals, 0xFFFFFFFF);
-
-            // Mask out the literals that no longer appear in the composed cofactor.
-            let mut existential = self.existential_mask();
-            array_warp_and(&mut existential, 0xFFFFFFFF);
-            array_and(&mut literals, &existential);
-        }
-
-        let mut unknowns = self.unknown_mask();
-
-        // Compute all the unknown values in the composed cofactor.
-        array_warp_and(&mut unknowns, 0xFFFFFFFF);
-        array_and_repeating(&mut unknowns, repeating_bits(Self::UNKNOWN, 2));
-
-        // Join the two (disjoint) sets of unknown and literal nodes.
-        array_or(&mut unknowns, &literals);
-
-        // Return the array we last wrote to.
-        unknowns
-
-        // TODO: We need to further simplify the composed cofactor by looking for literal siblings!
-    }
-
     /// Removes all nodes from the sub-tree rooted at `idx`.
     fn clear_subtree(self: &mut Self, idx: usize) {
         let mut start_idx = idx;
         let mut level: u32 = 0;
 
-        while self.mask.clear_range(start_idx, start_idx + (2 as usize).pow(level)) {
+        while self.mask.clear_range(start_idx, start_idx + (2usize).pow(level)) {
             match self.mask.left(start_idx) {
                 Some(left_idx) => {
                     start_idx = left_idx;
@@ -378,7 +349,9 @@ impl Cofactor<'_> {
 
     /// This function assigns the value of the node at `idx` to `resolution`
     /// and attempts to resolve its way up the cofactor tree as far as it can.
-    fn simplify(self: &mut Self, mut idx: usize, resolution: bool) {
+    /// When the branch up from `idx` cannot be resolved any further, the index
+    /// of the last node it was able to resolve is returned.
+    fn simplify(self: &mut Self, mut idx: usize, resolution: bool) -> usize {
         self.mask.set(idx, if resolution {Self::TRUE} else {Self::FALSE});
 
         while let Some(parent_idx) = self.mask.parent(idx) {
@@ -400,6 +373,95 @@ impl Cofactor<'_> {
 
         self.clear_subtree(idx);
         self.mask.set(idx, value);
+
+        idx
+    }
+
+    /// Intersects up to 32 cofactors together without performing any simplification.
+    /// In node-existential terms, this is analogous to computing the bitwise AND of
+    /// several cofactors.  Literals are preserved according to the intersected
+    /// existential mask.  These literals will never conflict with eachother
+    /// (assuming consistent variable assignment) because nodes can only be set to
+    /// literals by Boolean annihilation or truth table resolution.
+    fn mass_intersect(self: &Self, participation_mask: u32) -> CofactorArray {
+        let mut literals = self.literal_mask();
+
+        {
+            // Compute the union of all literals.
+            array_and(&mut literals, &self.mask.array);
+            array_warp_or(&mut literals, participation_mask);
+
+            // Mask out the literals that no longer appear in the intersected cofactor.
+            let mut existential = self.existential_mask();
+            array_warp_and(&mut existential, participation_mask);
+            array_and(&mut literals, &existential);
+        }
+
+        let mut unknowns = self.unknown_mask();
+
+        // Compute all the unknown values in the intersected cofactor.
+        array_warp_and(&mut unknowns, participation_mask);
+        array_and_repeating(&mut unknowns, repeating_bits(Self::UNKNOWN, 2));
+
+        // Join the two (disjoint) sets of unknown and literal nodes.
+        array_or(&mut unknowns, &literals);
+
+        // Return the array we last wrote to.
+        unknowns
+    }
+
+    /// TODO: THIS IS A DEVICE FUNCTION!!!
+    /// really need to work on this to make it make sense
+    /// this is going to be subject to lots of change
+    pub fn mass_simplify(self: &mut Self, mut idx: usize, mut resolution: bool, participants: usize, thread_id: u32) {
+        let mut requires_simplification = true;
+        let mut participation_mask = Self::thread_mask(participants);
+        let mut handler_id = thread_id;
+
+        // This loop handles simplification.
+        while requires_simplification && participation_mask != 0 && handler_id == thread_id {
+            // Have this thread simplify from its index.
+            let terminal_idx = self.simplify(idx, resolution);
+
+            // Have all threads intersect and update their cofactors.
+            self.mask.array = self.mass_intersect(participation_mask);
+
+            // If this thread's terminal node is not in the intersection, further simplification is no longer possible.
+            participation_mask &= !((self.value(terminal_idx).is_none() as u32) << thread_id);
+
+            // Check which threads in the warp (with still-present terminals) share terminal indices and parents.
+            let non_root_mask = ballot_sync(participation_mask, !self.mask.parent(terminal_idx).is_none());
+            let same_parent_mask = match_any_sync(non_root_mask, self.mask.parent(terminal_idx).unwrap_or(terminal_idx) as u32);
+            let same_terminal_mask = match_any_sync(non_root_mask, terminal_idx as u32);
+
+            // Check what other threads reached the sibling of this thread's terminal.
+            let sibling_mask = same_parent_mask & !same_terminal_mask;
+
+            // Further simplification from this thread's terminal is only necessary if siblings were found.
+            // Note: Threads which are no longer participating (e.g. threads with excluded terminals) have no siblings.
+            // This is because the sibling mask is a subset of the participation mask (TODO: Verify!).
+            requires_simplification = sibling_mask != 0;
+
+            // Let the same-parent thread with the lowest ID handle further simplification (if necessary).
+            handler_id = same_parent_mask.trailing_zeros();
+
+            // Check whether any other thread needs to perform further simplification.
+            participation_mask = redux_sync_or(participation_mask, (requires_simplification as u32).unbounded_shl(handler_id));
+
+            idx = terminal_idx;
+            resolution = match self.mask.get(terminal_idx) {
+                Self::FALSE => false,
+                Self::TRUE => true,
+                _ => panic!("terminal node did not resolve"),
+            };
+        }
+
+        //canonicity of result is determined by checking whether the loop terminated early!
+        //if the participation mask is 0, that means every thread was done!
+        //I think this still holds even when a thread drops out early due to an eliminated terminal
+        //the loop will exit with requires_simplification = false
+        //but if participation_mask is also 0 then no one else did anything past the point when you last took the intersection
+        participation_mask == 0;
     }
 }
 

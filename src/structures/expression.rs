@@ -85,7 +85,7 @@ pub enum Payload {
 pub const MAX_VARIABLE_OCCURRENCES: usize = (PAYLOAD - VARIABLE) as usize;
 pub const MAX_PROP_TREE_SIZE: usize = 2 * MAX_VARIABLE_OCCURRENCES;
 
-/// TODO
+/// TODO: turn this into a newtype so we're not impl'ing to an existing type!
 pub type PropositionalTree = UnitBinaryHeap<PropTreeNode, MAX_PROP_TREE_SIZE>;
 
 impl PropositionalTree {

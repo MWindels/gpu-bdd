@@ -5,6 +5,7 @@ use cuda_host::cuda_module;
 mod structures;
 
 use structures::expression::{PropositionalTree};
+use structures::cofactor::Cofactor;
 
 #[cuda_module]
 mod kernels {
@@ -21,6 +22,9 @@ mod kernels {
         }
         gpu_printf!("pt root: {}", pt[0][0]);
     }
+
+    //#[kernel]
+    //pub fn compose(cofactors: &[Cofactor])
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
