@@ -51,13 +51,13 @@ pub trait BinaryHeap<P: Zeroable + DeviceCopy, const N: usize>: Copy + Clone + D
 /// array where each element is its own node in the heap.
 #[derive(Copy, Clone, DeviceCopy)]
 pub struct UnitBinaryHeap<P: Zeroable + DeviceCopy, const N: usize> {
-    heap: [P; N],
+    array: [P; N],
 }
 
 impl<P: Zeroable + DeviceCopy, const N: usize> BinaryHeap<P, N> for UnitBinaryHeap<P, N> {
     fn new() -> Self {
         Self {
-            heap: [P::zeroed(); N],
+            array: [P::zeroed(); N],
         }
     }
 
@@ -70,13 +70,13 @@ impl<P: Zeroable + DeviceCopy, const N: usize> Index<usize> for UnitBinaryHeap<P
     type Output = P;
 
     fn index(self: &Self, idx: usize) -> &Self::Output {
-        &self.heap[idx]
+        &self.array[idx]
     }
 }
 
 impl<P: Zeroable + DeviceCopy, const N: usize> IndexMut<usize> for UnitBinaryHeap<P, N> {
     fn index_mut(self: &mut Self, idx: usize) -> &mut Self::Output {
-        &mut self.heap[idx]
+        &mut self.array[idx]
     }
 }
 

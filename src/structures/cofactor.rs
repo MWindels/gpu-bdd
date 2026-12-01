@@ -1,7 +1,7 @@
 use cuda_device::warp::{redux_sync_and, redux_sync_or, match_any_sync, ballot_sync};
 
 use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap, BinaryHeap};
-use super::expression::{Trit, MAX_PROP_TREE_SIZE, PropositionalTree};
+use super::expression::{Trit, MAX_PROP_TREE_SIZE, Payload, PropositionalTree};
 
 const COFACTOR_NODE_BITS: usize = 2;
 const COFACTOR_ELEMENTS: usize = MAX_PROP_TREE_SIZE.div_ceil(PACKED_ELEMENT_BITS / COFACTOR_NODE_BITS);
@@ -192,10 +192,14 @@ impl Cofactor<'_> {
 
     /// Creates a new cofactor of some propositional tree.
     pub fn new<'p>(prop_tree: &'p PropositionalTree) -> Cofactor<'p> {
-        Cofactor::<'p> {
+        let mut new = Cofactor::<'p> {
             prop_tree,
             mask: CofactorHeap::new(),
-        }
+        };
+
+        new.fill_subtree(0);
+
+        new
     }
 
     /// Returns a mask which governs participation in cofactor
@@ -305,6 +309,32 @@ impl Cofactor<'_> {
         }
     }
 
+    /// Adds nodes to the sub-tree rooted at `idx` based on what appears in the
+    /// original propositional tree.
+    fn fill_subtree(self: &mut Self, idx: usize) {
+        // Note: We don't use a prop-tree iterator here because we may need to set nodes to null just past the leaves.
+        // TODO: Assess whether it's worth having this function.  We don't really want overwrites to be possible.
+        match self.prop_tree.payload(idx) {
+            Payload::Null => {
+                self.mask.set(idx, Self::NULL);
+                return;
+            },
+            Payload::Literal(value) => {
+                self.mask.set(idx, if value {Self::TRUE} else {Self::FALSE});
+            },
+            _ => {
+                self.mask.set(idx, Self::UNKNOWN);
+            },
+        }
+
+        if let Some(left_idx) = self.mask.left(idx) {
+            self.fill_subtree(left_idx);
+        }
+        if let Some(right_idx) = self.mask.right(idx) {
+            self.fill_subtree(right_idx);
+        }
+    }
+
     /// Attempts to resolve the operator at `idx`.  Returns a Boolean to indicate
     /// whether or not the operator was resolvable.  This function sets the value
     /// of the operator if it was found to be resolvable and was previously unknown.
@@ -383,7 +413,7 @@ impl Cofactor<'_> {
     /// existential mask.  These literals will never conflict with eachother
     /// (assuming consistent variable assignment) because nodes can only be set to
     /// literals by Boolean annihilation or truth table resolution.
-    fn mass_intersect(self: &Self, participation_mask: u32) -> CofactorArray {
+    fn warp_intersect(self: &Self, participation_mask: u32) -> CofactorArray {
         let mut literals = self.literal_mask();
 
         {
@@ -413,7 +443,7 @@ impl Cofactor<'_> {
     /// TODO: THIS IS A DEVICE FUNCTION!!!
     /// really need to work on this to make it make sense
     /// this is going to be subject to lots of change
-    pub fn mass_simplify(self: &mut Self, mut idx: usize, mut resolution: bool, participants: usize, thread_id: u32) {
+    pub fn warp_simplify(self: &mut Self, mut idx: usize, mut resolution: bool, participants: usize, thread_id: u32) -> bool {
         let mut requires_simplification = true;
         let mut participation_mask = Self::thread_mask(participants);
         let mut handler_id = thread_id;
@@ -424,7 +454,7 @@ impl Cofactor<'_> {
             let terminal_idx = self.simplify(idx, resolution);
 
             // Have all threads intersect and update their cofactors.
-            self.mask.array = self.mass_intersect(participation_mask);
+            self.mask.array = self.warp_intersect(participation_mask);
 
             // If this thread's terminal node is not in the intersection, further simplification is no longer possible.
             participation_mask &= !((self.value(terminal_idx).is_none() as u32) << thread_id);
@@ -456,12 +486,8 @@ impl Cofactor<'_> {
             };
         }
 
-        //canonicity of result is determined by checking whether the loop terminated early!
-        //if the participation mask is 0, that means every thread was done!
-        //I think this still holds even when a thread drops out early due to an eliminated terminal
-        //the loop will exit with requires_simplification = false
-        //but if participation_mask is also 0 then no one else did anything past the point when you last took the intersection
-        participation_mask == 0;
+        // Return a flag representing whether or not this thread has the maximally simplified result of mass-intersection.
+        participation_mask == 0
     }
 }
 

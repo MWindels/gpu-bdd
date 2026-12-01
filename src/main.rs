@@ -23,8 +23,15 @@ mod kernels {
         gpu_printf!("pt root: {}", pt[0][0]);
     }
 
-    //#[kernel]
-    //pub fn compose(cofactors: &[Cofactor])
+    // TODO: !!!
+    #[kernel]
+    pub fn compose(prop_tree: PropositionalTree) {
+        let mut cofactor = Cofactor::new(&prop_tree);
+        //for now: set 1 warp per block
+        //each warp/block handles warp_simplifying all occurrences of a single variable
+        //(implicitly: each thread handles simplifying a single occurrence)
+        //so for n variables, we need 2n blocks to handle var = 1 and var = 0
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -34,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const N: usize = 1024;
     let a_host: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let b_host: Vec<f32> = (0..N).map(|i| (i * 2) as f32).collect();
-    let pt_host: PropositionalTree  = PropositionalTree::from_expr("");
+    let pt_host: PropositionalTree  = PropositionalTree::new("");
 
     let a_dev = DeviceBuffer::from_host(&stream, &a_host)?;
     let b_dev = DeviceBuffer::from_host(&stream, &b_host)?;
