@@ -1,43 +1,46 @@
-use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
-use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, thread, gpu_printf};
+use std::mem::size_of;
+use std::sync::Arc;
+
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, LaunchConfig1D};
+use cuda_device::{DisjointSlice, kernel, launch_bounds, launch_contract, warp, thread, gpu_assert};
 use cuda_host::cuda_module;
 
 mod structures;
+mod prefix_sum;
 
-use structures::expression::{PropositionalTree};
+use structures::expression::PropositionalTree;
 use structures::cofactor::Cofactor;
 
+/*
 #[cuda_module]
 mod kernels {
     use super::*;
 
     #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn vecadd(a: &[f32], b: &[f32], pt: &[PropositionalTree], mut c: DisjointSlice<f32>) {
-        let idx = thread::index_1d();
-        let idx_raw = idx.get();
-        if let Some(c_elem) = c.get_mut(idx) {
-            *c_elem = a[idx_raw] + b[idx_raw];
-        }
-        gpu_printf!("pt root: {}", pt[0][0]);
-    }
+    #[launch_bounds(32)]
+    #[launch_contract(domain = 1, block = (32, 1, 1))]
+    /// TODO
+    pub fn cofactor_library(occurrence_idxes: &[usize], variable_ranges: &[usize], prop_tree: &[PropositionalTree]) {
+        let variable = thread::blockIdx_x() as usize;
+        let occurrence = thread::threadIdx_x() as usize;
+        let resolution = thread::blockIdx_y() % 2 == 0;
 
-    // TODO: !!!
-    #[kernel]
-    pub fn compose(prop_tree: PropositionalTree) {
-        let mut cofactor = Cofactor::new(&prop_tree);
-        //for now: set 1 warp per block
-        //each warp/block handles warp_simplifying all occurrences of a single variable
-        //(implicitly: each thread handles simplifying a single occurrence)
-        //so for n variables, we need 2n blocks to handle var = 1 and var = 0
+        let variable_occurrences = variable_ranges[variable + 1] - variable_ranges[variable];
+
+        if occurrence < variable_occurrences {
+            let mut cofactor = Cofactor::new(&prop_tree[0]);
+
+            cofactor.warp_simplify(occurrence_idxes[variable_ranges[variable] + occurrence], resolution, variable_occurrences, occurrence as u32);
+        }
     }
 }
+*/
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
 
+    /*
     const N: usize = 1024;
     let a_host: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let b_host: Vec<f32> = (0..N).map(|i| (i * 2) as f32).collect();
@@ -47,7 +50,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let b_dev = DeviceBuffer::from_host(&stream, &b_host)?;
     let mut c_dev = DeviceBuffer::<f32>::zeroed(&stream, N)?;
     let pt_dev = DeviceBuffer::<PropositionalTree>::from_host(&stream, &[pt_host])?;
+    */
 
+    let mut operands = Vec::<usize>::from([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    prefix_sum::prefix_sum(&ctx, &stream, &mut operands)?;
+
+    for elem in operands {
+        println!("{}", elem)
+    }
+
+    /*
     // SAFETY: this package owns the embedded device bundle produced for the
     // kernels module above.
     let module = unsafe { kernels::load(&ctx)? };
@@ -65,5 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("FAILED: {} errors", errors);
         std::process::exit(1);
     }
+    */
+
     Ok(())
 }

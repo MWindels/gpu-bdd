@@ -17,7 +17,7 @@ macro_rules! cofactor_array {
 }
 
 /// Computes the result of repeating a `bits`-sized pattern across a packed element.
-const fn repeating_bits(pattern: PackedElement, bits: usize) -> PackedElement {
+pub const fn repeating_bits(pattern: PackedElement, bits: usize) -> PackedElement {
     if bits <= PACKED_ELEMENT_BITS {
         // Note: Could a warning be better here?
         debug_assert!(PACKED_ELEMENT_BITS % bits == 0, "pattern does not evenly divide the element size");
@@ -37,7 +37,7 @@ const fn repeating_bits(pattern: PackedElement, bits: usize) -> PackedElement {
 }
 
 /// Computes the result of repeating a one-byte pattern across a packed element.
-const fn repeating_byte(pattern: u8) -> PackedElement {
+pub const fn repeating_byte(pattern: u8) -> PackedElement {
     repeating_bits(pattern as PackedElement, 8)
 }
 
@@ -206,7 +206,7 @@ impl Cofactor<'_> {
     /// operations which take place at the warp level.
     fn thread_mask(participants: usize) -> u32 {
         assert!(participants <= 32, "no more than 32 cofactors can participate simultaneously");
-        (((((1u64) << participants) - 1) << 1) + 1) as u32
+        (((((1u64) << participants) - 1) << 1) | 1) as u32
     }
 
     /// Returns the value of the node at `idx` as a trit.  If the
@@ -293,7 +293,8 @@ impl Cofactor<'_> {
         high_bits
     }
 
-    /// Removes all nodes from the sub-tree rooted at `idx`.
+    /// Removes all nodes from the sub-tree rooted at `idx` by zeroing them.
+    /// Assumes that null nodes are represented with all zeros.
     fn clear_subtree(self: &mut Self, idx: usize) {
         let mut start_idx = idx;
         let mut level: u32 = 0;
@@ -457,6 +458,7 @@ impl Cofactor<'_> {
             self.mask.array = self.warp_intersect(participation_mask);
 
             // If this thread's terminal node is not in the intersection, further simplification is no longer possible.
+            // TODO: IF THE THREAD IS NO LONGER PARTICIPATING, IT MUST BREAK FROM THE LOOP!
             participation_mask &= !((self.value(terminal_idx).is_none() as u32) << thread_id);
 
             // Check which threads in the warp (with still-present terminals) share terminal indices and parents.

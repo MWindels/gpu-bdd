@@ -129,7 +129,7 @@ impl PropositionalTree {
     }
 
     /// Returns an iterator which produces indices into the tree depth first.
-    pub fn depth_first_traversal(self: &Self, start_idx: usize) -> PropositionalTreeIterator {
+    pub fn depth_first_traversal(self: &Self, start_idx: usize) -> PropositionalTreeIterator<'_> {
         PropositionalTreeIterator::new(self, start_idx)
     }
 
