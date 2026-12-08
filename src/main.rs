@@ -52,9 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pt_dev = DeviceBuffer::<PropositionalTree>::from_host(&stream, &[pt_host])?;
     */
 
-    let mut operands = Vec::<usize>::from([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let mut operands: Vec<usize> = (1..1000).collect();
 
-    prefix_sum::prefix_sum(&ctx, &stream, &mut operands)?;
+    let _ = prefix_sum::prefix_sum(&ctx, &stream, &mut operands)?;
 
     for elem in operands {
         println!("{}", elem)
