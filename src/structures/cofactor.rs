@@ -1,4 +1,5 @@
 use cuda_device::warp::{redux_sync_and, redux_sync_or, match_any_sync, ballot_sync};
+use cuda_device::debug::gpu_printf;
 
 use super::binary_tree::{PackedElement, PACKED_ELEMENT_BITS, PackedBinaryHeap, BinaryHeap};
 use super::expression::{Trit, MAX_PROP_TREE_SIZE, Payload, PropositionalTree};
@@ -209,9 +210,15 @@ impl Cofactor<'_> {
         (((((1u64) << participants) - 1) << 1) | 1) as u32
     }
 
+    /// Predicate which checks whether the given thread is active in
+    /// the given thread mask.
+    fn thread_active(thread_mask: u32, thread_id: u32) -> bool {
+        thread_mask & (1u32 << thread_id) != 0
+    }
+
     /// Returns the value of the node at `idx` as a trit.  If the
     /// node does not exist, None is returned instead.
-    fn value(self: &Self, idx: usize) -> Option<Trit> {
+    pub fn value(self: &Self, idx: usize) -> Option<Trit> {
         match self.mask.get(idx) {
             Self::UNKNOWN => Some(Trit::Unknown),
             Self::FALSE => Some(Trit::False),
@@ -321,7 +328,7 @@ impl Cofactor<'_> {
                 return;
             },
             Payload::Literal(value) => {
-                self.mask.set(idx, if value {Self::TRUE} else {Self::FALSE});
+                self.mask.set(idx, if self.prop_tree.negated(idx) ^ value {Self::TRUE} else {Self::FALSE});
             },
             _ => {
                 self.mask.set(idx, Self::UNKNOWN);
@@ -340,41 +347,39 @@ impl Cofactor<'_> {
     /// whether or not the operator was resolvable.  This function sets the value
     /// of the operator if it was found to be resolvable and was previously unknown.
     /// This function does not clear the sub-trees of resolved nodes.  If the node at
-    /// `idx` is not an operator, this function returns an error.
-    fn resolve(self: &mut Self, idx: usize) -> Result<bool, &'static str> {
+    /// `idx` is not an operator, this function panics.
+    fn resolve(self: &mut Self, idx: usize) -> bool {
         if let Some(value) = self.value(idx) {
             match value {
                 Trit::False | Trit::True => {
-                    Ok(true)
+                    true
                 },
                 Trit::Unknown => {
-                    // Start by checking whether we've actually got an operator.
-                    let operator = self.prop_tree.operator(idx)?;
-
                     if let Some(left_idx) = self.mask.left(idx)
                     && let Some(left_value) = self.value(left_idx)
                     && let Some(right_idx) = self.mask.right(idx)
                     && let Some(right_value) = self.value(right_idx) {
-                        match operator(left_value, right_value) {
+                        // Note that this function call takes negation into account.
+                        match self.prop_tree.operate(idx, left_value, right_value) {
                             Trit::False => {
                                 self.mask.set(idx, Self::FALSE);
-                                Ok(true)
+                                true
                             },
                             Trit::True => {
                                 self.mask.set(idx, Self::TRUE);
-                                Ok(true)
+                                true
                             },
                             Trit::Unknown => {
-                                Ok(false)
+                                false
                             },
                         }
                     } else {
-                        Err("operators must have two children")
+                        panic!("operators must have two children");
                     }
                 },
             }
         } else {
-            Err("cannot resolve node which does not exist")
+            panic!("cannot resolve node which does not exist");
         }
     }
 
@@ -383,18 +388,12 @@ impl Cofactor<'_> {
     /// When the branch up from `idx` cannot be resolved any further, the index
     /// of the last node it was able to resolve is returned.
     fn simplify(self: &mut Self, mut idx: usize, resolution: bool) -> usize {
-        self.mask.set(idx, if resolution {Self::TRUE} else {Self::FALSE});
+        // When setting values in the cofactor mask to literals, it is important to preserve negation from the prop tree.
+        self.mask.set(idx, if self.prop_tree.negated(idx) ^ resolution {Self::TRUE} else {Self::FALSE});
 
         while let Some(parent_idx) = self.mask.parent(idx) {
-            match self.resolve(parent_idx) {
-                Ok(resolvable) => {
-                    if !resolvable {
-                        break;
-                    }
-                },
-                Err(message) => {
-                    panic!("{}", message);
-                },
+            if !self.resolve(parent_idx) {
+                break;
             }
 
             idx = parent_idx;
@@ -441,55 +440,91 @@ impl Cofactor<'_> {
         unknowns
     }
 
-    /// TODO: THIS IS A DEVICE FUNCTION!!!
-    /// really need to work on this to make it make sense
-    /// this is going to be subject to lots of change
-    pub fn warp_simplify(self: &mut Self, mut idx: usize, mut resolution: bool, participants: usize, thread_id: u32) -> bool {
-        let mut requires_simplification = true;
-        let mut participation_mask = Self::thread_mask(participants);
-        let mut handler_id = thread_id;
+    /// After a call to `warp_intersect`, this function will determine which
+    /// thread should handle further simplification from the given terminal
+    /// index (or its sibling).  If simplification from the terminal index is
+    /// necessary, the ID of the handler thread will be returned.  Otherwise,
+    /// `None` will be returned.  This function must only be called after a call
+    /// to `warp_intersect`.  If any of the involved cofactors are modified in
+    /// the meantime, this function's behaviour is undefined.
+    fn next_handler(self: &Self, mut thread_mask: u32, thread_id: u32, terminal_idx: usize) -> Option<u32> {
+        // Further simplification is only possible for threads which have a terminal node in the cofactor.
+        thread_mask = ballot_sync(thread_mask, self.value(terminal_idx).is_some());
 
-        // This loop handles simplification.
-        while requires_simplification && participation_mask != 0 && handler_id == thread_id {
+        if Self::thread_active(thread_mask, thread_id) {
+            // Threads which have reached the root node cannot simplify the cofactor any further, so omit them.
+            thread_mask = ballot_sync(thread_mask, self.mask.parent(terminal_idx).is_some());
+
+            if Self::thread_active(thread_mask, thread_id) {
+                // Check which threads share terminal indices and parents.
+                let same_parent_mask = match_any_sync(thread_mask, self.mask.parent(terminal_idx).unwrap() as u32);
+                let same_terminal_mask = match_any_sync(thread_mask, terminal_idx as u32);
+
+                // Check what other threads reached the sibling of this thread's terminal.
+                let sibling_mask = same_parent_mask & !same_terminal_mask;
+
+                if sibling_mask != 0 {
+                    // Other threads terminated at this thread's terminal's sibling, so further simplification is necessary.
+                    // We delegate further simplification to the same-parent thread with the lowest ID.
+                    return Some(same_parent_mask.trailing_zeros());
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Simplifies all occurrences of a single variable in a cofactor after
+    /// resolving them to a given value.  This is a device function, and is
+    /// intended to operate across a number of threads in a warp.  Each thread
+    /// handles simplification of an individual occurrence of the variable.  The
+    /// results from each thread are collected together in this function, and at
+    /// least one thread will produce a canonical (maximally simplified) cofactor.
+    /// The function returns the ID of a thread with a maximally simplified cofactor.
+    pub fn warp_simplify(self: &mut Self, mut idx: usize, mut resolution: bool, participants: usize, thread_id: u32) -> u32 {
+        // Note: These are for logging purposes only.
+        let initial_resolution = resolution;
+        let initial_variable = match self.prop_tree.payload(idx) {
+            Payload::Variable(id) => id,
+            _ => panic!("simplifying from a prop-tree node which is not a variable"),
+        };
+
+        let initial_participation_mask = Self::thread_mask(participants);
+        let mut participation_mask = initial_participation_mask;
+        let mut handler_id = Some(thread_id);
+
+        while let Some(h_id) = handler_id && h_id == thread_id {
             // Have this thread simplify from its index.
             let terminal_idx = self.simplify(idx, resolution);
 
             // Have all threads intersect and update their cofactors.
             self.mask.array = self.warp_intersect(participation_mask);
 
-            // If this thread's terminal node is not in the intersection, further simplification is no longer possible.
-            // TODO: IF THE THREAD IS NO LONGER PARTICIPATING, IT MUST BREAK FROM THE LOOP!
-            participation_mask &= !((self.value(terminal_idx).is_none() as u32) << thread_id);
+            // Figure out which thread (if any) will perform further simplification.
+            handler_id = self.next_handler(participation_mask, thread_id, terminal_idx);
 
-            // Check which threads in the warp (with still-present terminals) share terminal indices and parents.
-            let non_root_mask = ballot_sync(participation_mask, !self.mask.parent(terminal_idx).is_none());
-            let same_parent_mask = match_any_sync(non_root_mask, self.mask.parent(terminal_idx).unwrap_or(terminal_idx) as u32);
-            let same_terminal_mask = match_any_sync(non_root_mask, terminal_idx as u32);
+            // Exchange information about which threads are performing futher simplification.
+            // This helps determine the canonicity of the resulting cofactor (i.e. is it maximally simplified).
+            participation_mask = redux_sync_or(participation_mask, (handler_id.is_some() as u32) << handler_id.unwrap_or(0));
 
-            // Check what other threads reached the sibling of this thread's terminal.
-            let sibling_mask = same_parent_mask & !same_terminal_mask;
+            // Note: These logs are produced for testing purposes only.
+            gpu_printf!("[var.occ.res: {}.{}.{}] CONTINUING PARTICIPANTS: {:X} (HANDLER: {}, TERMINAL: [{}] = {})\n", initial_variable, thread_id, initial_resolution, participation_mask, handler_id.unwrap_or(999), terminal_idx, self.mask.get(terminal_idx));
 
-            // Further simplification from this thread's terminal is only necessary if siblings were found.
-            // Note: Threads which are no longer participating (e.g. threads with excluded terminals) have no siblings.
-            // This is because the sibling mask is a subset of the participation mask (TODO: Verify!).
-            requires_simplification = sibling_mask != 0;
-
-            // Let the same-parent thread with the lowest ID handle further simplification (if necessary).
-            handler_id = same_parent_mask.trailing_zeros();
-
-            // Check whether any other thread needs to perform further simplification.
-            participation_mask = redux_sync_or(participation_mask, (requires_simplification as u32).unbounded_shl(handler_id));
-
-            idx = terminal_idx;
-            resolution = match self.mask.get(terminal_idx) {
-                Self::FALSE => false,
-                Self::TRUE => true,
-                _ => panic!("terminal node did not resolve"),
-            };
+            // The terminal node of a handler thread is necessarily present in the intersected cofactor.
+            // The terminals of other threads may not be present in the intersection, so avoid looking for them.
+            if Self::thread_active(participation_mask, thread_id) {
+                idx = terminal_idx;
+                resolution = match self.mask.get(terminal_idx) {
+                    Self::FALSE => false,
+                    Self::TRUE => true,
+                    _ => panic!("new handler's terminal node did not resolve or is not present in intersection"),
+                };
+            }
         }
 
-        // Return a flag representing whether or not this thread has the maximally simplified result of mass-intersection.
-        participation_mask == 0
+        // Discover which threads have the maximally simplified intersection.
+        // Return the ID of a single one of those threads deterministically across all threads.
+        ballot_sync(initial_participation_mask, participation_mask == 0).trailing_zeros()
     }
 }
 

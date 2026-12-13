@@ -33,11 +33,6 @@ pub fn trit_and(a: Trit, b: Trit) -> Trit {
     }
 }
 
-/// Computes the logical NAND of two trits.
-pub fn trit_nand(a: Trit, b: Trit) -> Trit {
-    trit_not(trit_and(a, b))
-}
-
 /// Computes the logical OR of two trits.
 pub fn trit_or(a: Trit, b: Trit) -> Trit {
     match a {
@@ -48,11 +43,6 @@ pub fn trit_or(a: Trit, b: Trit) -> Trit {
             _ => Trit::Unknown,
         },
     }
-}
-
-/// Computes the logical NOR of two trits.
-pub fn trit_nor(a: Trit, b: Trit) -> Trit {
-    trit_not(trit_or(a, b))
 }
 
 pub type PropTreeNode = u8;
@@ -119,10 +109,25 @@ impl PropositionalTree {
                 let (l, r) = (self.heap.left(l)?, self.heap.right(l)?);
 
                 self.heap[l] = VARIABLE + 0;
-                self.heap[r] = TRUE;
+                self.heap[r] = AND; {
+                    let (l, r) = (self.heap.left(r)?, self.heap.right(r)?);
+
+                    self.heap[l] = VARIABLE + 0;
+                    self.heap[r] = VARIABLE + 1;
+                }
             }
             
-            self.heap[r] = FALSE;
+            self.heap[r] = OR; {
+                let (l, r) = (self.heap.left(r)?, self.heap.right(r)?);
+
+                self.heap[l] = NEGATE | OR; {
+                    let (l, r) = (self.heap.left(l)?, self.heap.right(l)?);
+
+                    self.heap[l] = VARIABLE + 1;
+                    self.heap[r] = FALSE;
+                }
+                self.heap[r] = NEGATE | VARIABLE + 0
+            }
 
             Some(())
         }().unwrap();
@@ -152,28 +157,21 @@ impl PropositionalTree {
         (self.heap[idx] & NEGATE) != 0
     }
 
-    /// Returns a function which corresponds to the operator represented by the
-    /// node at `idx`.  If the node is not an operator, an error is returned.
-    pub fn operator(self: &Self, idx: usize) -> Result<fn(Trit, Trit) -> Trit, &'static str> {
-        match self.payload(idx) {
-            Payload::And => {
-                if self.negated(idx) {
-                    Ok(trit_nand)
-                } else {
-                    Ok(trit_and)
-                }
-            },
-            Payload::Or => {
-                if self.negated(idx) {
-                    Ok(trit_nor)
-                } else {
-                    Ok(trit_or)
-                }
-            },
-            _ => {
-                Err("prop-tree node is not an operator")
-            },
+    /// Assuming that the node at `idx` represents an operator, this function
+    /// returns the result of applying that operator to two trits.  If the node
+    /// at `idx` is not an operator, the function panics.
+    pub fn operate(self: &Self, idx: usize, a: Trit, b: Trit) -> Trit {
+        let mut result = match self.payload(idx) {
+            Payload::And => trit_and(a, b),
+            Payload::Or => trit_or(a, b),
+            _ => panic!("prop-tree node is not an operator"),
+        };
+
+        if self.negated(idx) {
+            result = trit_not(result);
         }
+
+        result
     }
 
     /// Returns an iterator which produces all unique variables in the tree.

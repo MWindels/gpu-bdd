@@ -167,7 +167,7 @@ impl<const N: usize, const BITS: usize> PackedBinaryHeap<N, BITS> {
     /// Zeros all nodes in the range [`low_idx`, `high_idx`).  If the
     /// heap was mutated, `true` is returned, otherwise `false` is returned.
     pub fn clear_range(self: &mut Self, low_idx: usize, mut high_idx: usize) -> bool {
-        high_idx = high_idx.max(Self::cap());
+        high_idx = high_idx.min(Self::cap());
 
         let mut mutated = false;
 
